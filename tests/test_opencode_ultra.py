@@ -1157,6 +1157,33 @@ def test_doctor_audits_permissions_configs_t3_settings_and_symlinks(temp_home, t
     report = switcher.doctor(t3_settings_path=t3_settings)
     assert report["ok"] is True, report
 
+    # Real ~/.t3/userdata/settings.json stores providerInstances as an object keyed by instanceId.
+    t3_settings.write_text(
+        json.dumps(
+            {
+                "providerInstances": {
+                    "opencode": {
+                        "driver": "opencode",
+                        "displayName": "OpenCode (LunaRoute)",
+                        "enabled": True,
+                        "config": {"binaryPath": "/opt/homebrew/bin/opencode"},
+                    },
+                    "opencode-ultra-matt": {
+                        "driver": "opencode",
+                        "enabled": True,
+                        "config": {"binaryPath": str(wrapper)},
+                        "environment": [
+                            {"name": "XDG_DATA_HOME", "value": str(switcher.account_xdg_dir("1") / "data")}
+                        ],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    dict_report = switcher.doctor(t3_settings_path=t3_settings)
+    assert dict_report["ok"] is True, dict_report
+
     # Inject a Lunaroute plugin into Ultra config -> doctor flags error.
     cfg = switcher.account_xdg_dir("1") / "config" / "opencode" / "opencode.json"
     cfg.write_text(json.dumps({"plugin": ["@lunaroute/opencode-extension"]}), encoding="utf-8")

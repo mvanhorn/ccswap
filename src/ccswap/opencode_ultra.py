@@ -2061,14 +2061,21 @@ class OpenCodeUltraAccountSwitcher:
                 instances = t3_doc.get("providerInstances")
                 if instances is None:
                     _record("t3-settings", True, "no providerInstances configured yet")
-                elif not isinstance(instances, list):
-                    _record("t3-settings", False, "providerInstances must be a JSON array")
+                elif not isinstance(instances, (dict, list)):
+                    _record("t3-settings", False, "providerInstances must be a JSON object or array")
                 else:
+                    if isinstance(instances, dict):
+                        normalized_instances = [
+                            {"instanceId": key, **val}
+                            for key, val in instances.items()
+                            if isinstance(val, dict)
+                        ]
+                    else:
+                        normalized_instances = [inst for inst in instances if isinstance(inst, dict)]
                     ultra_instances = [
                         inst
-                        for inst in instances
-                        if isinstance(inst, dict)
-                        and (
+                        for inst in normalized_instances
+                        if (
                             "opencode-ultra" in str(inst.get("instanceId") or "").lower()
                             or "opencode-ultra" in str((inst.get("config") or {}).get("binaryPath") or "").lower()
                         )
