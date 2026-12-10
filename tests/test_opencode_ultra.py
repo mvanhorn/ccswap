@@ -1345,10 +1345,13 @@ def test_cli_export_reconcile_record_and_remove_roundtrip(temp_home, tmp_path, c
     assert switcher.list_payload()["accounts"] == []
 
 
-def test_unparseable_402_countdown_uses_24h_fallback_and_clear_exhausted(temp_home):
+def test_unparseable_402_countdown_uses_24h_fallback_and_clear_exhausted(temp_home, monkeypatch):
+    import ccswap.opencode_ultra as mod
+
     switcher = OpenCodeUltraAccountSwitcher()
     _seed_enrolled_account(switcher, "1", "matt@gmail.com", "sub-1")
     now = 1_796_930_000.0
+    monkeypatch.setattr(mod.time, "time", lambda: now)
     db_path = switcher.account_db_path("1")
     _insert_message(
         db_path,
@@ -1365,7 +1368,7 @@ def test_unparseable_402_countdown_uses_24h_fallback_and_clear_exhausted(temp_ho
             },
         },
     )
-    payload = switcher.list_payload(now=now)
+    payload = switcher.list_payload()
     acct = payload["accounts"][0]
     assert acct["usage"]["spend"]["limitReached"] is True
     assert acct["usage"]["spend"]["resetsAt"] is not None
@@ -1373,7 +1376,8 @@ def test_unparseable_402_countdown_uses_24h_fallback_and_clear_exhausted(temp_ho
     assert stored["resetsAtEstimated"] is True
 
     # After 24h bounded fallback elapses, account recovers automatically.
-    after_24h = switcher.list_payload(now=now + 86401)
+    monkeypatch.setattr(mod.time, "time", lambda: now + 86401)
+    after_24h = switcher.list_payload()
     assert after_24h["accounts"][0]["usage"]["spend"].get("limitReached") is not True
 
     # Manual clear-exhausted clears exhaustion immediately.
