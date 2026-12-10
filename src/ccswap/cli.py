@@ -1619,6 +1619,7 @@ def _opencode_ultra_command(argv: list[str]) -> None:
     run.add_argument("account_pos", nargs="?", metavar="NUM|EMAIL")
     run.add_argument("--account", dest="account_opt", metavar="NUM|EMAIL")
     run.add_argument("--auto-pick", action="store_true")
+    run.add_argument("--strategy", choices=("lowest-spend", "sticky"), default="lowest-spend")
     run.add_argument("--fail-closed", action="store_true")
     run.add_argument("--quiet", action="store_true")
 
@@ -1682,6 +1683,7 @@ def _opencode_ultra_command(argv: list[str]) -> None:
                 opencode_args,
                 account=account,
                 auto_pick=args.auto_pick,
+                strategy=args.strategy,
                 fail_closed=args.fail_closed,
                 quiet=args.quiet,
             )

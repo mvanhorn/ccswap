@@ -1923,8 +1923,20 @@ class OpenCodeUltraAccountSwitcher:
             return f"account {number} ({acct['email']}) has an active live session"
         return None
 
-    def auto_pick_account(self, *, persist_updates: bool = False) -> str | None:
-        """Pick lowest 30d USD spend account, skipping unavailable/live-locked and preferring regular over standby."""
+    def auto_pick_account(
+        self,
+        *,
+        persist_updates: bool = False,
+        strategy: str = "lowest-spend",
+    ) -> str | None:
+        """Pick an available account.
+
+        - ``lowest-spend`` (default): lowest 30d USD spend, skipping live-locked accounts.
+        - ``sticky``: stay on the first healthy non-standby slot by slot order (ignoring
+          live-session locks so a single T3 instance reliably resumes sessions across idle
+          restarts) and rotate to the next healthy slot only when the current one hits 402,
+          is disabled, or expires.
+        """
         data = self._roster()
         accounts = data["accounts"]
         if not accounts:
@@ -1932,6 +1944,7 @@ class OpenCodeUltraAccountSwitcher:
         regular: list[tuple[float, int, str]] = []
         standby: list[tuple[float, int, str]] = []
         now = time.time()
+        sticky = strategy == "sticky"
         for number in sorted(accounts, key=int):
             acct = accounts[number]
             if acct.get("disabled"):
@@ -1941,10 +1954,11 @@ class OpenCodeUltraAccountSwitcher:
                 scanned["pilot_expired"]
                 or scanned["refresh_conflict"]
                 or scanned["exhausted"]
-                or scanned["live_session"]
+                or (not sticky and scanned["live_session"])
             ):
                 continue
-            entry = (scanned["usd_30d"], int(number), number)
+            sort_key = 0.0 if sticky else scanned["usd_30d"]
+            entry = (sort_key, int(number), number)
             if acct.get("standby"):
                 standby.append(entry)
             else:
@@ -1961,6 +1975,7 @@ class OpenCodeUltraAccountSwitcher:
         *,
         account: str | None = None,
         auto_pick: bool = False,
+        strategy: str = "lowest-spend",
         fail_closed: bool = False,
         quiet: bool = False,
     ) -> None:
@@ -1995,7 +2010,7 @@ class OpenCodeUltraAccountSwitcher:
         else:
             # Default to auto-pick when no explicit --account is given.
             del auto_pick
-            selected = self.auto_pick_account()
+            selected = self.auto_pick_account(strategy=strategy)
             if selected is None:
                 reason = "no available OpenCode Ultra account"
 

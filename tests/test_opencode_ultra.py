@@ -1443,3 +1443,29 @@ def test_fail_closed_run_exits_3_when_opencode_binary_missing(temp_home):
     assert proc.returncode == 3
     assert proc.stdout == ""
     assert "opencode-ultra run" in proc.stderr.lower()
+
+
+def test_sticky_strategy_stays_on_slot_until_402_then_rotates(temp_home):
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "lauren@gmail.com", "sub-1")
+    _seed_enrolled_account(switcher, "2", "matt@gmail.com", "sub-2")
+
+    # Even after Account 1 has much higher 30d spend, sticky stays on Account 1 so T3 threads resume cleanly.
+    now_ms = int(time.time() * 1000)
+    _insert_message(
+        switcher.account_db_path("1"),
+        msg_id="msg-sticky-high-spend",
+        created_ms=now_ms,
+        data={
+            "time": {"created": now_ms, "completed": now_ms},
+            "model": {"providerID": "google-ai-plan", "id": "gemini-4-neon"},
+            "tokens": {"input": 2_000_000, "output": 500_000},
+            "finish": "stop",
+        },
+    )
+    assert switcher.auto_pick_account(strategy="lowest-spend") == "2"
+    assert switcher.auto_pick_account(strategy="sticky") == "1"
+
+    # Once Account 1 hits 402, sticky rotates automatically to Account 2.
+    switcher.record_402("1", resets_at="2027-01-05T00:00:00Z")
+    assert switcher.auto_pick_account(strategy="sticky") == "2"
