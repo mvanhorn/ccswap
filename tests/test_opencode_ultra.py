@@ -562,6 +562,7 @@ def _seed_enrolled_account(
         db_path,
         cred_value=cred_value or _sample_cred_value(email, sub, dpop_key=_sample_dpop_key(slot)),
     )
+    db_path.chmod(0o600)
     roster = switcher._roster() if switcher.sequence_file.exists() else {"version": 1, "accounts": {}}
     roster["accounts"][slot] = {
         "email": email,
@@ -1342,3 +1343,99 @@ def test_cli_export_reconcile_record_and_remove_roundtrip(temp_home, tmp_path, c
         cli.main()
     capsys.readouterr()
     assert switcher.list_payload()["accounts"] == []
+
+
+def test_unparseable_402_countdown_uses_24h_fallback_and_clear_exhausted(temp_home):
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "matt@gmail.com", "sub-1")
+    now = 1_796_930_000.0
+    db_path = switcher.account_db_path("1")
+    _insert_message(
+        db_path,
+        msg_id="msg-unparseable-402",
+        session_id="sess-1",
+        created_ms=int(now * 1000),
+        data={
+            "time": {"created": int(now * 1000), "completed": int(now * 1000)},
+            "model": {"providerID": "google-ai-plan", "id": "gemini-4-neon"},
+            "finish": "error",
+            "error": {
+                "type": "provider_error",
+                "message": "You've reached your monthly Google AI Ultra allowance in third-party apps. Resets on Jan 5.",
+            },
+        },
+    )
+    payload = switcher.list_payload(now=now)
+    acct = payload["accounts"][0]
+    assert acct["usage"]["spend"]["limitReached"] is True
+    assert acct["usage"]["spend"]["resetsAt"] is not None
+    stored = json.loads(switcher.usage_state_path("1").read_text(encoding="utf-8"))
+    assert stored["resetsAtEstimated"] is True
+
+    # After 24h bounded fallback elapses, account recovers automatically.
+    after_24h = switcher.list_payload(now=now + 86401)
+    assert after_24h["accounts"][0]["usage"]["spend"].get("limitReached") is not True
+
+    # Manual clear-exhausted clears exhaustion immediately.
+    switcher.record_402("1", resets_at="2027-01-05T00:00:00Z", at_ts="2026-12-10T10:00:00Z")
+    cleared = switcher.clear_exhausted("1")
+    assert cleared["exhaustedAt"] is None
+    assert cleared["resetsAt"] is None
+
+
+def test_corrupt_usage_state_does_not_crash_list_payload(temp_home):
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "matt@gmail.com", "sub-1")
+    p = switcher.usage_state_path("1")
+    p.write_text("{corrupt json", encoding="utf-8")
+    p.chmod(0o600)
+    payload = switcher.list_payload()
+    assert len(payload["accounts"]) == 1
+    assert payload["accounts"][0]["email"] == "matt@gmail.com"
+
+
+def test_record_usage_whitelists_fields_and_drops_content(temp_home):
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "matt@gmail.com", "sub-1")
+    switcher.record_usage(
+        "1",
+        [
+            {
+                "id": "msg-wl-1",
+                "session_id": "s-1",
+                "type": "assistant",
+                "time_created": 1_796_930_000_000,
+                "data": {
+                    "model": {"providerID": "google-ai-plan", "id": "gemini-4-neon", "extra": "drop"},
+                    "tokens": {"input": 100, "output": 50},
+                    "time": {"created": 1_796_930_000_000},
+                    "finish": "stop",
+                    "content": "TOP SECRET ASSISTANT REPLY",
+                    "native": {"raw": "drop-me"},
+                },
+            }
+        ],
+    )
+    raw_text = switcher.osc_usage_path("1").read_text(encoding="utf-8")
+    assert "TOP SECRET" not in raw_text
+    assert "drop-me" not in raw_text
+    row = json.loads(raw_text.splitlines()[0])
+    assert row["data"]["tokens"] == {"input": 100, "output": 50}
+    assert row["data"]["model"] == {"providerID": "google-ai-plan", "id": "gemini-4-neon"}
+
+
+def test_fail_closed_run_exits_3_when_opencode_binary_missing(temp_home):
+    env = dict(os.environ)
+    env["HOME"] = str(temp_home)
+    env["OPENCODE_BIN"] = str(temp_home / "nonexistent-opencode")
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    proc = subprocess.run(
+        [sys.executable, "-m", "ccswap", "opencode-ultra", "run", "--account", "1", "--fail-closed", "--quiet", "--", "run"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 3
+    assert proc.stdout == ""
+    assert "opencode-ultra run" in proc.stderr.lower()

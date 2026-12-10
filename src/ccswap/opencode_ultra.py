@@ -232,7 +232,7 @@ def _refuse_real_home_write(target: Path) -> None:
 
 
 def resolve_opencode_bin() -> str:
-    """Resolve the OpenCode binary via OPENCODE_BIN or PATH."""
+    """Resolve the OpenCode binary via OPENCODE_BIN, PATH, or standard Homebrew locations."""
     override = (os.environ.get("OPENCODE_BIN") or "").strip()
     if override:
         candidate = Path(override)
@@ -240,9 +240,13 @@ def resolve_opencode_bin() -> str:
             return str(candidate.absolute())
         raise OpenCodeUltraError(f"OPENCODE_BIN is not an executable file: {override}")
     binary = shutil.which("opencode")
-    if binary is None:
-        raise OpenCodeUltraError("OpenCode CLI ('opencode') is not installed or not on PATH")
-    return str(Path(binary).absolute())
+    if binary is not None:
+        return str(Path(binary).absolute())
+    for fallback in ("/opt/homebrew/bin/opencode", "/usr/local/bin/opencode"):
+        candidate = Path(fallback)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate.absolute())
+    raise OpenCodeUltraError("OpenCode CLI ('opencode') is not installed or not on PATH")
 
 
 def _rates_for_model(model_id: str) -> tuple[float, float, float, float]:
@@ -707,6 +711,12 @@ class OpenCodeUltraAccountSwitcher:
             return {}
         return self._read_json(path)
 
+    def _read_usage_state_safe(self, number: str) -> tuple[dict[str, Any], str | None]:
+        try:
+            return self._read_usage_state(number), None
+        except OpenCodeUltraError as exc:
+            return {}, str(exc)
+
     def _write_usage_state(self, number: str, state: dict[str, Any]) -> None:
         # Defense in depth: never persist raw credential secrets into usage state.
         sanitized = {
@@ -763,7 +773,7 @@ class OpenCodeUltraAccountSwitcher:
             )
 
         if scan["latest_402"] is not None:
-            err_ts, resets_at_iso, err_msg = scan["latest_402"]
+            err_ts, resets_at_iso, err_msg, _estimated = scan["latest_402"]
             return {
                 "exhausted": True,
                 "exhaustedAt": _iso_utc_ms(err_ts),
@@ -882,10 +892,17 @@ class OpenCodeUltraAccountSwitcher:
                     raise OpenCodeUltraError(f"Target account directory already exists: {target_root}")
                 os.replace(stage_root, target_root)
                 promoted = True
-                # Ensure permissions on promoted root and clean config.
+                # Ensure permissions on promoted root, database, and clean config.
                 self._ensure_private_dir(target_root)
-                for rel in ("data", "config", "cache", "state"):
+                for rel in ("data", "data/opencode", "config", "config/opencode", "cache", "state"):
                     self._ensure_private_dir(target_root / rel)
+                for db_file in (
+                    target_root / "data" / "opencode" / "opencode.db",
+                    target_root / "data" / "opencode" / "opencode.db-wal",
+                    target_root / "data" / "opencode" / "opencode.db-shm",
+                ):
+                    if db_file.exists() and not db_file.is_symlink():
+                        db_file.chmod(0o600)
                 self._write_json(
                     target_root / "config" / "opencode" / "opencode.json",
                     CLEAN_OPENCODE_CONFIG,
@@ -931,8 +948,9 @@ class OpenCodeUltraAccountSwitcher:
             conn.execute(f"PRAGMA busy_timeout = {_DB_BUSY_WRITE_MS}")
             conn.execute("BEGIN IMMEDIATE")
             cols = {row[1] for row in conn.execute("PRAGMA table_info(credential)").fetchall()}
+            order_clause = "ORDER BY active DESC, rowid DESC" if "active" in cols else "ORDER BY rowid DESC"
             existing = conn.execute(
-                "SELECT rowid FROM credential WHERE integration_id = ? ORDER BY rowid DESC LIMIT 1",
+                f"SELECT rowid FROM credential WHERE integration_id = ? {order_clause} LIMIT 1",
                 (INTEGRATION_ID,),
             ).fetchone()
             if existing is not None:
@@ -1107,9 +1125,14 @@ class OpenCodeUltraAccountSwitcher:
                         latest_ineligible = (ts_s, err_msg)
                 elif _ALLOWANCE_402_RE.search(err_msg):
                     delta_s = parse_reset_countdown_seconds(err_msg)
-                    resets_iso = _iso_utc(ts_s + delta_s) if delta_s is not None else None
+                    if delta_s is not None:
+                        resets_iso = _iso_utc(ts_s + delta_s)
+                        estimated = False
+                    else:
+                        resets_iso = _iso_utc(ts_s + 86400)
+                        estimated = True
                     if latest_402 is None or ts_s > latest_402[0]:
-                        latest_402 = (ts_s, resets_iso, err_msg)
+                        latest_402 = (ts_s, resets_iso, err_msg, estimated)
             else:
                 if latest_success_ts is None or ts_s > latest_success_ts:
                     latest_success_ts = ts_s
@@ -1173,12 +1196,41 @@ class OpenCodeUltraAccountSwitcher:
                 if msg_id in seen_ids:
                     continue
                 seen_ids.add(msg_id)
+                raw_data = raw.get("data")
+                if isinstance(raw_data, str):
+                    try:
+                        parsed_data = json.loads(raw_data)
+                    except ValueError:
+                        parsed_data = {}
+                elif isinstance(raw_data, dict):
+                    parsed_data = raw_data
+                else:
+                    parsed_data = {}
+                clean_data: dict[str, Any] = {}
+                if isinstance(parsed_data.get("model"), dict):
+                    clean_model = {
+                        k: parsed_data["model"][k]
+                        for k in ("providerID", "id", "modelID")
+                        if k in parsed_data["model"]
+                    }
+                    if clean_model:
+                        clean_data["model"] = clean_model
+                for keep_key in ("tokens", "time", "finish", "role"):
+                    if keep_key in parsed_data:
+                        clean_data[keep_key] = parsed_data[keep_key]
+                err_obj = parsed_data.get("error")
+                if isinstance(err_obj, dict):
+                    clean_err = {k: err_obj[k] for k in ("type", "message") if k in err_obj}
+                    if clean_err:
+                        clean_data["error"] = clean_err
+                elif isinstance(err_obj, str):
+                    clean_data["error"] = {"message": err_obj}
                 sanitized = {
                     "id": msg_id,
                     "session_id": str(raw.get("session_id") or ""),
                     "type": str(raw.get("type") or "assistant"),
                     "time_created": raw.get("time_created"),
-                    "data": raw.get("data"),
+                    "data": clean_data,
                 }
                 existing.append(sanitized)
                 added += 1
@@ -1236,9 +1288,14 @@ class OpenCodeUltraAccountSwitcher:
                         latest_ineligible = (ts_s, err_msg)
                 elif _ALLOWANCE_402_RE.search(err_msg):
                     delta_s = parse_reset_countdown_seconds(err_msg)
-                    resets_iso = _iso_utc(ts_s + delta_s) if delta_s is not None else None
+                    if delta_s is not None:
+                        resets_iso = _iso_utc(ts_s + delta_s)
+                        estimated = False
+                    else:
+                        resets_iso = _iso_utc(ts_s + 86400)
+                        estimated = True
                     if latest_402 is None or ts_s > latest_402[0]:
-                        latest_402 = (ts_s, resets_iso, err_msg)
+                        latest_402 = (ts_s, resets_iso, err_msg, estimated)
             else:
                 if latest_success_ts is None or ts_s > latest_success_ts:
                     latest_success_ts = ts_s
@@ -1271,42 +1328,51 @@ class OpenCodeUltraAccountSwitcher:
             usd_30d += _price_tokens(msg["model"], tokens)
         usd_30d = round(usd_30d, 4)
 
-        state = self._read_usage_state(number)
-        dirty = False
+        state, state_read_error = self._read_usage_state_safe(number)
+        updates: dict[str, Any] = {}
         should_notify_402 = False
 
         # 1. Terminal pilot sunset check (no auto-recovery).
         if state.get("pilotExpired") or latest_ineligible is not None:
             if not state.get("pilotExpired"):
-                state["pilotExpired"] = True
-                state["resetsAt"] = None
-                state["exhaustedAt"] = None
-                state["pilotExpiredMessage"] = latest_ineligible[1] if latest_ineligible else None
-                dirty = True
+                updates["pilotExpired"] = True
+                updates["resetsAt"] = None
+                updates["resetsAtEstimated"] = False
+                updates["exhaustedAt"] = None
+                updates["pilotExpiredMessage"] = latest_ineligible[1] if latest_ineligible else None
         else:
             # 2. Automatic T3 402 capture from session_message.
             if latest_402 is not None:
-                err_ts, resets_iso, err_msg = latest_402
+                err_ts, resets_iso, err_msg, estimated = latest_402
                 resets_ts = _parse_iso_ts(resets_iso)
                 stored_exh_ts = _parse_iso_ts(state.get("exhaustedAt"))
                 superseded_by_success = latest_success_ts is not None and latest_success_ts > err_ts
                 already_expired = resets_ts is not None and now >= resets_ts
                 is_newer_402 = stored_exh_ts is None or err_ts > stored_exh_ts + 0.001
                 if is_newer_402 and not superseded_by_success and not already_expired:
-                    state["exhaustedAt"] = _iso_utc_ms(err_ts)
-                    state["resetsAt"] = resets_iso
-                    state["exhaustedMessage"] = err_msg
+                    new_exh = _iso_utc_ms(err_ts)
+                    updates["exhaustedAt"] = new_exh
+                    updates["resetsAt"] = resets_iso
+                    updates["resetsAtEstimated"] = estimated
+                    updates["exhaustedMessage"] = err_msg
                     if usd_30d > 0 or not state.get("learnedCapUsd"):
-                        state["learnedCapUsd"] = usd_30d
-                    dirty = True
-                    if state.get("notified402At") != state["exhaustedAt"]:
-                        state["notified402At"] = state["exhaustedAt"]
+                        updates["learnedCapUsd"] = usd_30d
+                    if persist_updates and state.get("notified402At") != new_exh:
+                        updates["notified402At"] = new_exh
                         should_notify_402 = True
 
             # 3. Evidence-based auto-recovery on stored exhaustion.
-            if state.get("exhaustedAt"):
-                exh_ts = _parse_iso_ts(state.get("exhaustedAt"))
-                resets_ts = _parse_iso_ts(state.get("resetsAt"))
+            eff_exh = updates.get("exhaustedAt", state.get("exhaustedAt"))
+            eff_resets = updates.get("resetsAt", state.get("resetsAt"))
+            if eff_exh:
+                exh_ts = _parse_iso_ts(eff_exh)
+                resets_ts = _parse_iso_ts(eff_resets)
+                # Bounded fallback if an older state file has exhaustedAt without resetsAt.
+                if resets_ts is None and exh_ts is not None:
+                    eff_resets = _iso_utc(exh_ts + 86400)
+                    resets_ts = exh_ts + 86400
+                    updates["resetsAt"] = eff_resets
+                    updates["resetsAtEstimated"] = True
                 time_recovered = resets_ts is not None and now >= resets_ts
                 turn_recovered = (
                     exh_ts is not None
@@ -1314,16 +1380,23 @@ class OpenCodeUltraAccountSwitcher:
                     and latest_success_ts > exh_ts
                 )
                 if time_recovered or turn_recovered:
-                    state["exhaustedAt"] = None
-                    state["resetsAt"] = None
-                    state["exhaustedMessage"] = None
-                    dirty = True
+                    updates["exhaustedAt"] = None
+                    updates["resetsAt"] = None
+                    updates["resetsAtEstimated"] = False
+                    updates["exhaustedMessage"] = None
 
-        if dirty and persist_updates:
-            with contextlib.suppress(OpenCodeUltraError):
-                self._write_usage_state(number, state)
+        if updates:
+            state.update(updates)
+            if persist_updates and state_read_error is None:
+                with contextlib.suppress(OpenCodeUltraError):
+                    with self._account_lock(number):
+                        fresh, fresh_err = self._read_usage_state_safe(number)
+                        if fresh_err is None:
+                            fresh.update(updates)
+                            self._write_usage_state(number, fresh)
+                            state = fresh
 
-        if should_notify_402:
+        if should_notify_402 and persist_updates:
             self._notify_402(
                 number,
                 str(acct["email"]),
@@ -1413,6 +1486,7 @@ class OpenCodeUltraAccountSwitcher:
                 last_good=usage_dict,
                 fetched_at=now,
                 age_s=0.0,
+                last_error=state_read_error,
             ),
             "state": state,
             "usd_30d": usd_30d,
@@ -1522,8 +1596,9 @@ class OpenCodeUltraAccountSwitcher:
                 conn.execute(f"PRAGMA busy_timeout = {_DB_BUSY_WRITE_MS}")
                 conn.execute("BEGIN IMMEDIATE")
                 cols = {row[1] for row in conn.execute("PRAGMA table_info(credential)").fetchall()}
+                order_clause = "ORDER BY active DESC, rowid DESC" if "active" in cols else "ORDER BY rowid DESC"
                 row = conn.execute(
-                    "SELECT rowid, value FROM credential WHERE integration_id = ? ORDER BY rowid DESC LIMIT 1",
+                    f"SELECT rowid, value FROM credential WHERE integration_id = ? {order_clause} LIMIT 1",
                     (INTEGRATION_ID,),
                 ).fetchone()
                 if row is None:
@@ -1531,7 +1606,11 @@ class OpenCodeUltraAccountSwitcher:
                     raise OpenCodeUltraError("Canonical OpenCode database has no google-ai-plan credential")
 
                 rowid, raw_canonical = row
-                canonical_doc = json.loads(raw_canonical)
+                try:
+                    canonical_doc = json.loads(raw_canonical)
+                except ValueError as exc:
+                    conn.execute("ROLLBACK")
+                    raise OpenCodeUltraError(f"Canonical credential JSON is corrupt: {exc}") from None
                 canonical = _validate_credential_value(canonical_doc)
 
                 # Verify durable identity: sub, email, and ES256 dpopKey public coords.
@@ -1773,41 +1852,65 @@ class OpenCodeUltraAccountSwitcher:
         accounts = self._roster()["accounts"]
         return [(n, accounts[n]["email"]) for n in sorted(accounts, key=int) if accounts[n].get("standby")]
 
+    def clear_exhausted(self, identifier: str) -> dict[str, Any]:
+        """Manually clear stored exhaustion/reset markers for a slot."""
+        data = self._roster()
+        number = self._resolve(identifier, data)
+        with self._account_lock(number):
+            state, _ = self._read_usage_state_safe(number)
+            state["exhaustedAt"] = None
+            state["resetsAt"] = None
+            state["resetsAtEstimated"] = False
+            state["exhaustedMessage"] = None
+            self._write_usage_state(number, state)
+            return state
+
     def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
         with self._lock():
             data = self._roster()
             number = self._resolve(identifier, data)
-            if self.is_live_locked(number):
-                raise OpenCodeUltraError(
-                    f"Account {number} has an active live session; stop it before removing"
-                )
-            if not assume_yes and input(f"Remove OpenCode Ultra account {number}? [y/N] ").lower() != "y":
-                return
-            xdg_dir = self.account_xdg_dir(number, data)
-            data["accounts"].pop(number)
-            self._write_json(self.sequence_file, data)
-            if xdg_dir.exists() and not xdg_dir.is_symlink():
-                _refuse_real_home_write(xdg_dir)
-                shutil.rmtree(xdg_dir, ignore_errors=True)
-            for path in (
-                self.usage_state_path(number),
-                self.osc_usage_path(number),
-                self.live_lock_path(number),
-                self.account_lock_path(number),
-            ):
-                if path.exists() or path.is_symlink():
-                    _refuse_real_home_write(path)
-                    path.unlink(missing_ok=True)
+            with self._account_lock(number):
+                if self.is_live_locked(number):
+                    raise OpenCodeUltraError(
+                        f"Account {number} has an active live session; stop it before removing"
+                    )
+                if not assume_yes and input(f"Remove OpenCode Ultra account {number}? [y/N] ").lower() != "y":
+                    return
+                xdg_dir = self.account_xdg_dir(number, data)
+                data["accounts"].pop(number)
+                self._write_json(self.sequence_file, data)
+                if xdg_dir.exists() and not xdg_dir.is_symlink():
+                    _refuse_real_home_write(xdg_dir)
+                    shutil.rmtree(xdg_dir, ignore_errors=True)
+                for path in (
+                    self.usage_state_path(number),
+                    self.osc_usage_path(number),
+                    self.live_lock_path(number),
+                ):
+                    if path.exists() or path.is_symlink():
+                        _refuse_real_home_write(path)
+                        path.unlink(missing_ok=True)
+            lock_file = self.account_lock_path(number)
+            if lock_file.exists() or lock_file.is_symlink():
+                _refuse_real_home_write(lock_file)
+                lock_file.unlink(missing_ok=True)
         print(f"Removed OpenCode Ultra account {number}")
 
     # ------------------------------------------------------------------
     # Account selection & fail-closed runner
     # ------------------------------------------------------------------
 
-    def _account_unavailability_reason(self, number: str, acct: Mapping[str, Any], *, check_live_lock: bool) -> str | None:
+    def _account_unavailability_reason(
+        self,
+        number: str,
+        acct: Mapping[str, Any],
+        *,
+        check_live_lock: bool,
+        persist_updates: bool = False,
+    ) -> str | None:
         if acct.get("disabled"):
             return f"account {number} ({acct['email']}) is disabled"
-        scanned = self._scan_account_usage(number, acct)
+        scanned = self._scan_account_usage(number, acct, persist_updates=persist_updates)
         if scanned["pilot_expired"]:
             return f"account {number} ({acct['email']}) pilot has expired"
         if scanned["refresh_conflict"]:
@@ -1820,7 +1923,7 @@ class OpenCodeUltraAccountSwitcher:
             return f"account {number} ({acct['email']}) has an active live session"
         return None
 
-    def auto_pick_account(self) -> str | None:
+    def auto_pick_account(self, *, persist_updates: bool = False) -> str | None:
         """Pick lowest 30d USD spend account, skipping unavailable/live-locked and preferring regular over standby."""
         data = self._roster()
         accounts = data["accounts"]
@@ -1833,7 +1936,7 @@ class OpenCodeUltraAccountSwitcher:
             acct = accounts[number]
             if acct.get("disabled"):
                 continue
-            scanned = self._scan_account_usage(number, acct, now=now)
+            scanned = self._scan_account_usage(number, acct, now=now, persist_updates=persist_updates)
             if (
                 scanned["pilot_expired"]
                 or scanned["refresh_conflict"]
@@ -1866,9 +1969,10 @@ class OpenCodeUltraAccountSwitcher:
 
         # Short-circuit pure metadata queries before account lookup or --fail-closed checks.
         if len(opencode_args) == 1 and opencode_args[0] in ("--version", "-v", "--help", "-h"):
-            meta_root = Path(tempfile.mkdtemp(prefix="ccswap-opencode-meta-"))
+            meta_root = self.backup_dir / "meta-xdg"
+            self._ensure_private_dir(meta_root)
             for rel in ("data", "config/opencode", "cache", "state"):
-                (meta_root / rel).mkdir(parents=True, exist_ok=True)
+                self._ensure_private_dir(meta_root / rel)
             env = build_isolated_env(meta_root)
             os.environ.clear()
             os.environ.update(env)
@@ -2023,6 +2127,7 @@ class OpenCodeUltraAccountSwitcher:
                 _check_mode(xdg / rel, 0o700)
             cfg = xdg / "config" / "opencode" / "opencode.json"
             _check_mode(cfg, 0o600)
+            _check_mode(xdg / "data" / "opencode" / "opencode.db", 0o600)
             _check_mode(self.usage_state_path(number), 0o600)
             _check_mode(self.osc_usage_path(number), 0o600)
             if cfg.is_file() and not cfg.is_symlink():
@@ -2104,6 +2209,10 @@ class OpenCodeUltraAccountSwitcher:
                                 wrapper_issues.append(f"{iid}: wrapper not executable at {expanded}")
                             else:
                                 body = expanded.read_text(encoding="utf-8", errors="replace")
+                                if "opencode-ultra run" not in body or " -- " not in body:
+                                    wrapper_issues.append(
+                                        f"{iid}: wrapper {expanded} must invoke 'opencode-ultra run ... -- \"$@\"'"
+                                    )
                                 if "--fail-closed" not in body:
                                     wrapper_issues.append(f"{iid}: wrapper {expanded} missing --fail-closed")
                                 if "@lunaroute" in body.lower():

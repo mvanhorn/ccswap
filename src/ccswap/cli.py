@@ -1343,6 +1343,9 @@ def _provider_command(spec, argv: list[str]) -> None:
             method = switcher.status if args.action == "status" else switcher.usage_status
             method(json_output=args.json)
     except ClaudeSwitchError as exc:
+        if args.action == "run" and getattr(args, "fail_closed", False):
+            print(f"ccswap opencode-ultra run: {exc}", file=sys.stderr)
+            sys.exit(3)
         if getattr(args, "json", False):
             print(json.dumps(error_envelope(exc)))
         else:
@@ -1547,6 +1550,9 @@ def _codex_command(argv: list[str]) -> None:
             if args.json:
                 print(json.dumps(result, indent=2))
     except ClaudeSwitchError as exc:
+        if args.action == "run" and getattr(args, "fail_closed", False):
+            print(f"ccswap opencode-ultra run: {exc}", file=sys.stderr)
+            sys.exit(3)
         if getattr(args, "json", False):
             print(json.dumps(error_envelope(exc)))
         else:
@@ -1567,11 +1573,14 @@ class _OpenCodeUltraRunParser(argparse.ArgumentParser):
 
 
 def _read_json_input(file_path: str | None) -> object:
-    raw = (
-        open(file_path, encoding="utf-8").read()
-        if file_path and file_path != "-"
-        else sys.stdin.read()
-    )
+    if file_path and file_path != "-":
+        try:
+            with open(file_path, encoding="utf-8") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            raise ClaudeSwitchError(f"Cannot read JSON input file {file_path}: {exc}") from None
+    else:
+        raw = sys.stdin.read()
     try:
         return json.loads(raw)
     except ValueError as exc:
@@ -1639,6 +1648,9 @@ def _opencode_ultra_command(argv: list[str]) -> None:
     rec_inel.add_argument("account", metavar="NUM|EMAIL")
     rec_inel.add_argument("--message", default=None)
 
+    clr_exh = sub.add_parser("clear-exhausted", help="Clear stored 402 exhaustion state for a slot")
+    clr_exh.add_argument("account", metavar="NUM|EMAIL")
+
     standby = sub.add_parser("standby", help="Mark a slot as standby or list standby slots")
     standby.add_argument("account", nargs="?", metavar="NUM|EMAIL")
     standby.add_argument("--unset", action="store_true")
@@ -1705,6 +1717,9 @@ def _opencode_ultra_command(argv: list[str]) -> None:
         elif args.action == "record-ineligible":
             state = switcher.record_ineligible(args.account, message=args.message)
             print(json.dumps(state))
+        elif args.action == "clear-exhausted":
+            state = switcher.clear_exhausted(args.account)
+            print(json.dumps(state))
         elif args.action == "standby":
             _run_standby(switcher, "OpenCode Ultra", args.account, args.unset)
         elif args.action in ("disable", "enable"):
@@ -1722,6 +1737,9 @@ def _opencode_ultra_command(argv: list[str]) -> None:
             if not report["ok"]:
                 sys.exit(1)
     except ClaudeSwitchError as exc:
+        if args.action == "run" and getattr(args, "fail_closed", False):
+            print(f"ccswap opencode-ultra run: {exc}", file=sys.stderr)
+            sys.exit(3)
         if getattr(args, "json", False):
             print(json.dumps(error_envelope(exc)))
         else:
