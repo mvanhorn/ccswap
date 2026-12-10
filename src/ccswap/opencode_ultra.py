@@ -1562,7 +1562,7 @@ class OpenCodeUltraAccountSwitcher:
                 "id": row["id"],
                 "integrationID": row["integrationID"],
                 "label": row["label"],
-                "active": row["active"],
+                "active": bool(row["active"]),
                 "value": row["value"],
                 "pre_refresh": validated["refresh"],
                 "pre_expires": validated["expires"],
