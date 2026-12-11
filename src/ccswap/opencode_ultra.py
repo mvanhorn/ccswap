@@ -462,10 +462,47 @@ def build_isolated_env(
 class OpenCodeUltraAccountSwitcher:
     """Isolated multi-account Google AI Ultra provider for OpenCode v2.5.1."""
 
-    def __init__(self, debug: bool = False, *, notifier: EventNotifier | None = None) -> None:
+    def __init__(
+        self,
+        debug: bool = False,
+        *,
+        notifier: EventNotifier | None = None,
+        credit_prober: Any = None,
+    ) -> None:
         del debug
         self._injected_notifier = notifier
         self._cached_notifier: EventNotifier | None = None
+        self._credit_prober = credit_prober
+        self._credit_keys: Any = None
+
+    @property
+    def credit_keys(self):
+        """Gemini API prepaid credit keys: the fallback pool behind the Ultra slots."""
+        if self._credit_keys is None:
+            from ccswap.gemini_credits import GeminiCreditKeys
+
+            self._credit_keys = GeminiCreditKeys(self, prober=self._credit_prober)
+        return self._credit_keys
+
+    def _credit_rows(self) -> tuple[list[dict[str, Any]], str | None]:
+        try:
+            return self.credit_keys.list_status(), None
+        except ClaudeSwitchError as exc:
+            return [], str(exc)
+        except (OSError, ValueError) as exc:
+            return [], f"credit keys unreadable: {type(exc).__name__}"
+
+    def _credit_key_for(self, identifier: str, data: Mapping[str, Any] | None = None) -> str | None:
+        """Resolve ``key:<id>`` or a credit key's display number (101+), unless it names an Ultra slot."""
+        ident = str(identifier).strip()
+        if data is not None and ident in data.get("accounts", {}):
+            return None
+        if not (ident.lower().startswith("key:") or (ident.isdigit() and int(ident) >= 100)):
+            return None
+        try:
+            return self.credit_keys.resolve(ident)
+        except ClaudeSwitchError:
+            return None
 
     @property
     def backup_dir(self) -> Path:
@@ -996,12 +1033,23 @@ class OpenCodeUltraAccountSwitcher:
     # Read-only spend & 402 scanner + OSC sidecar usage ledger
     # ------------------------------------------------------------------
 
-    def _scan_db_messages(self, db_path: Path, *, since_s: float) -> dict[str, Any]:
-        """Read-only WAL-safe scan of session_message rows for google-ai-plan."""
+    def _scan_db_messages(
+        self,
+        db_path: Path,
+        *,
+        since_s: float,
+        provider_ids: tuple[str, ...] = (INTEGRATION_ID,),
+    ) -> dict[str, Any]:
+        """Read-only WAL-safe scan of session_message rows for google-ai-plan.
+
+        ``provider_ids`` lets the Gemini API credit-key runner reuse this
+        harvester for its own isolated database (provider ``gemini-credits``).
+        """
         messages: dict[str, dict[str, Any]] = {}
         latest_success_ts: float | None = None
         latest_402: tuple[float, str | None, str] | None = None
         latest_ineligible: tuple[float, str] | None = None
+        latest_error: tuple[float, str] | None = None
 
         if not db_path.is_file() or db_path.is_symlink():
             return {
@@ -1009,6 +1057,7 @@ class OpenCodeUltraAccountSwitcher:
                 "latest_success_ts": latest_success_ts,
                 "latest_402": latest_402,
                 "latest_ineligible": latest_ineligible,
+                "latest_error": latest_error,
             }
 
         since_ms = int(since_s * 1000)
@@ -1024,6 +1073,7 @@ class OpenCodeUltraAccountSwitcher:
                     "latest_success_ts": latest_success_ts,
                     "latest_402": latest_402,
                     "latest_ineligible": latest_ineligible,
+                    "latest_error": latest_error,
                 }
             msg_cols = {row[1] for row in conn.execute("PRAGMA table_info(session_message)").fetchall()}
             has_seq = "seq" in msg_cols
@@ -1089,6 +1139,7 @@ class OpenCodeUltraAccountSwitcher:
                 "latest_success_ts": latest_success_ts,
                 "latest_402": latest_402,
                 "latest_ineligible": latest_ineligible,
+                "latest_error": latest_error,
             }
         finally:
             conn.close()
@@ -1104,7 +1155,7 @@ class OpenCodeUltraAccountSwitcher:
             if not isinstance(data, dict):
                 continue
             provider_id, model_id = _extract_model_and_provider(data)
-            if provider_id != INTEGRATION_ID:
+            if provider_id not in provider_ids:
                 continue
             ts_s = _extract_message_ts_s(data, created_raw)
             if ts_s is None or ts_s < since_s:
@@ -1120,6 +1171,8 @@ class OpenCodeUltraAccountSwitcher:
             err_msg = _extract_error_message(data)
             is_error = finish == "error" or bool(err_msg)
             if is_error:
+                if latest_error is None or ts_s > latest_error[0]:
+                    latest_error = (ts_s, err_msg)
                 if _INELIGIBLE_RE.search(err_msg):
                     if latest_ineligible is None or ts_s > latest_ineligible[0]:
                         latest_ineligible = (ts_s, err_msg)
@@ -1152,6 +1205,7 @@ class OpenCodeUltraAccountSwitcher:
             "latest_success_ts": latest_success_ts,
             "latest_402": latest_402,
             "latest_ineligible": latest_ineligible,
+            "latest_error": latest_error,
         }
 
     def _read_osc_usage_rows(self, number: str) -> list[dict[str, Any]]:
@@ -1707,8 +1761,9 @@ class OpenCodeUltraAccountSwitcher:
         del fetch
         now = time.time()
         if not self.sequence_file.exists() and not self.sequence_file.is_symlink():
-            return AccountsSnapshot(None, (), now)
-        data = self._roster()
+            data: dict[str, Any] = {"version": 1, "accounts": {}}
+        else:
+            data = self._roster()
         snaps: list[AccountSnapshot] = []
         for number in sorted(data["accounts"], key=int):
             acct = data["accounts"][number]
@@ -1727,12 +1782,62 @@ class OpenCodeUltraAccountSwitcher:
                     standby=bool(acct.get("standby")),
                 )
             )
+        credit_rows, _ = self._credit_rows()
+        for row in credit_rows:
+            snaps.append(self._credit_snapshot(row, now))
         return AccountsSnapshot(None, tuple(snaps), now)
+
+    @staticmethod
+    def _credit_usage_dict(row: Mapping[str, Any]) -> dict[str, Any]:
+        spent = row.get("spentUsd") or 0.0
+        unavailable = row["status"] in ("depleted-until-reset", "free-tier-unavailable", "ceiling-reached")
+        pct = 100.0 if unavailable else row.get("pct", 0.0)
+        spend: dict[str, Any] = {
+            "used": spent,
+            "limit": row.get("ceilingUsd"),
+            "pct": pct,
+            "currency": "USD",
+        }
+        scoped: dict[str, Any] = {"name": f"Credits ({row['status']})", "window": "cycle", "pct": pct}
+        if unavailable:
+            spend["limit_reached"] = True
+            resets = row.get("depletedUntil") if row["status"] == "depleted-until-reset" else None
+            if resets:
+                spend["resets_at"] = resets
+                scoped["resets_at"] = resets
+        return {"spend": spend, "scoped": [scoped]}
+
+    def _credit_snapshot(self, row: Mapping[str, Any], now: float) -> AccountSnapshot:
+        detail = None
+        if row["status"] == "free-tier-unavailable":
+            detail = "Project answers as free tier (limit 0); credits unavailable"
+        elif row["status"] == "unknown":
+            detail = "Not verified yet (probe pending)"
+        return AccountSnapshot(
+            number=str(row["number"]),
+            email=row["label"],
+            org_name=f"{PROVIDER_LABEL} credits",
+            org_uuid="",
+            is_active=False,
+            kind="api_key",
+            switchable=False,
+            usage=UsageEntry(
+                last_good=self._credit_usage_dict(row),
+                fetched_at=now,
+                age_s=0.0,
+                last_error=detail,
+            ),
+            disabled=bool(row.get("disabled")),
+            standby=False,
+        )
 
     def list_payload(self, sort: str | None = None) -> dict[str, Any]:
         del sort
         now = time.time()
-        data = self._roster()
+        if not self.sequence_file.exists() and not self.sequence_file.is_symlink():
+            data: dict[str, Any] = {"version": 1, "accounts": {}}
+        else:
+            data = self._roster()
         rows: list[dict[str, Any]] = []
         for number in sorted(data["accounts"], key=int):
             acct = data["accounts"][number]
@@ -1762,19 +1867,24 @@ class OpenCodeUltraAccountSwitcher:
             if scanned["refresh_conflict"]:
                 row["refreshConflict"] = True
             rows.append(row)
-        return {
+        credit_rows, credit_error = self._credit_rows()
+        payload: dict[str, Any] = {
             "schemaVersion": SCHEMA_VERSION,
             "provider": PROVIDER_ID,
             "activeAccountNumber": None,
             "accounts": rows,
+            "creditKeys": credit_rows,
         }
+        if credit_error:
+            payload["creditKeysError"] = credit_error
+        return payload
 
     def list_accounts(self, json_output: bool = False, sort: str | None = None) -> dict[str, Any]:
         payload = self.list_payload(sort=sort)
         if json_output:
             print(json.dumps(payload, indent=2))
             return payload
-        if not payload["accounts"]:
+        if not payload["accounts"] and not payload.get("creditKeys"):
             print("No managed OpenCode Ultra accounts")
             return payload
         mode = load_ui_settings(paths.get_backup_root()).effective_quota_display
@@ -1801,7 +1911,30 @@ class OpenCodeUltraAccountSwitcher:
                 for win in acct["usage"].get("scoped", []):
                     reset = f" · resets {win['resetsAt']}" if win.get("resetsAt") else ""
                     print(f"    {win['name']}: {mode.label(win['pct'])}{reset}")
+        self._print_credit_rows(payload.get("creditKeys") or [], payload.get("creditKeysError"))
         return payload
+
+    @staticmethod
+    def _print_credit_rows(rows: list[dict[str, Any]], error: str | None = None) -> None:
+        if error:
+            print(f"Gemini API credit keys: {error}")
+        for row in rows:
+            flags = [f for f, on in (("live", row.get("liveSession")), ("disabled", row.get("disabled"))) if on]
+            suffix = f" ({', '.join(flags)})" if flags else ""
+            print(f"{row['number']:>3}  {row['label']}  [Gemini API credits]{suffix}")
+            spent = row.get("spentUsd")
+            spent_str = f"${spent:.2f}" if isinstance(spent, (int, float)) else "unknown"
+            print(
+                f"    status: {row['status']}  cycle spend: {spent_str} / ${row['ceilingUsd']:.2f} ceiling"
+                f" (grant ${row['grantUsd']:.2f}, resets {row['resetsAt']})"
+            )
+            if row["status"] == "depleted-until-reset" and row.get("depletedUntil"):
+                print(f"    depleted until {row['depletedUntil']} (then re-probed)")
+            if row.get("lastProbeAt"):
+                print(
+                    f"    last probe {row['lastProbeAt']}: {row.get('lastProbeResult')}"
+                    f" (HTTP {row.get('lastProbeStatus')}); next allowed {row.get('nextProbeAt')}"
+                )
 
     def status(self, json_output: bool = False) -> dict[str, Any]:
         payload = self.list_payload()
@@ -1812,14 +1945,21 @@ class OpenCodeUltraAccountSwitcher:
             "accountCount": len(payload["accounts"]),
             "liveSessions": [a["number"] for a in payload["accounts"] if a["liveSession"]],
             "accounts": payload["accounts"],
+            "creditKeys": payload.get("creditKeys", []),
+            "creditKeysUsable": [k["id"] for k in payload.get("creditKeys", []) if k.get("usable")],
         }
+        if payload.get("creditKeysError"):
+            summary["creditKeysError"] = payload["creditKeysError"]
         if json_output:
             print(json.dumps(summary, indent=2))
-        elif not payload["accounts"]:
+        elif not payload["accounts"] and not summary["creditKeys"]:
             print("No managed OpenCode Ultra accounts")
         else:
             live = ", ".join(str(n) for n in summary["liveSessions"]) or "none"
             print(f"{PROVIDER_LABEL}: {summary['accountCount']} enrolled account(s), live sessions: {live}")
+            usable = ", ".join(summary["creditKeysUsable"]) or "none"
+            print(f"Gemini API credit keys: {len(summary['creditKeys'])} enrolled, usable fallback: {usable}")
+            self._print_credit_rows(summary["creditKeys"], summary.get("creditKeysError"))
         return summary
 
     def usage_status(self, json_output: bool = False) -> dict[str, Any]:
@@ -1830,6 +1970,13 @@ class OpenCodeUltraAccountSwitcher:
         print(f"Enrolled OpenCode Ultra account {result['number']}: {result['email']}")
 
     def set_account_disabled(self, identifier: str, disabled: bool) -> None:
+        roster = self._roster() if self.sequence_file.exists() else {"accounts": {}}
+        key_id = self._credit_key_for(identifier, roster)
+        if key_id is not None:
+            self.credit_keys.update_settings(key_id, disabled=disabled)
+            verb = "Disabled" if disabled else "Enabled"
+            print(f"{verb} Gemini API credit key {key_id}")
+            return
         with self._lock():
             data = self._roster()
             number = self._resolve(identifier, data)
@@ -1840,6 +1987,9 @@ class OpenCodeUltraAccountSwitcher:
         print(f"{verb} OpenCode Ultra account {number}: {acct['email']}")
 
     def set_account_standby(self, identifier: str, standby: bool) -> tuple[str, str]:
+        roster = self._roster() if self.sequence_file.exists() else {"accounts": {}}
+        if self._credit_key_for(identifier, roster) is not None:
+            raise OpenCodeUltraError("Credit keys have no standby mode; they are always the fallback after Ultra slots")
         with self._lock():
             data = self._roster()
             number = self._resolve(identifier, data)
@@ -1866,6 +2016,14 @@ class OpenCodeUltraAccountSwitcher:
             return state
 
     def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
+        roster = self._roster() if self.sequence_file.exists() else {"accounts": {}}
+        key_id = self._credit_key_for(identifier, roster)
+        if key_id is not None:
+            if not assume_yes and input(f"Remove Gemini API credit key {key_id}? [y/N] ").lower() != "y":
+                return
+            self.credit_keys.remove(key_id)
+            print(f"Removed Gemini API credit key {key_id} (spend ledger kept)")
+            return
         with self._lock():
             data = self._roster()
             number = self._resolve(identifier, data)
@@ -1978,8 +2136,14 @@ class OpenCodeUltraAccountSwitcher:
         strategy: str = "lowest-spend",
         fail_closed: bool = False,
         quiet: bool = False,
+        credit_key: str | None = None,
+        credit_fallback: bool = True,
     ) -> None:
-        """Exec opencode directly under isolated XDG custody and an inherited LOCK_SH."""
+        """Exec opencode under isolated XDG custody and an inherited LOCK_SH.
+
+        Auto-pick order: Ultra OAuth slots (existing strategy), then Gemini API
+        credit keys whose status is ok, then fail closed.
+        """
         opencode_bin = resolve_opencode_bin()
 
         # Short-circuit pure metadata queries before account lookup or --fail-closed checks.
@@ -1994,9 +2158,16 @@ class OpenCodeUltraAccountSwitcher:
             os.execv(opencode_bin, [opencode_bin, *opencode_args])
             return
 
-        data = self._roster()
+        if not self.sequence_file.exists() and not self.sequence_file.is_symlink():
+            data: dict[str, Any] = {"version": 1, "accounts": {}}
+        else:
+            data = self._roster()
         selected: str | None = None
         reason: str | None = None
+
+        if credit_key is not None:
+            self._run_on_credit_key(credit_key, opencode_bin, opencode_args, fail_closed=fail_closed, quiet=quiet)
+            return
 
         if account is not None:
             try:
@@ -2010,9 +2181,18 @@ class OpenCodeUltraAccountSwitcher:
         else:
             # Default to auto-pick when no explicit --account is given.
             del auto_pick
-            selected = self.auto_pick_account(strategy=strategy)
+            selected = self.auto_pick_account(strategy=strategy) if data["accounts"] else None
             if selected is None:
                 reason = "no available OpenCode Ultra account"
+                if credit_fallback:
+                    key_id, key_reasons = self.credit_keys.pick(probe=True)
+                    if key_id is not None:
+                        self._run_on_credit_key(
+                            key_id, opencode_bin, opencode_args, fail_closed=fail_closed, quiet=quiet
+                        )
+                        return
+                    if key_reasons:
+                        reason += "; " + "; ".join(key_reasons)
 
         if selected is None or reason is not None:
             msg = f"ccswap opencode-ultra run: {reason or 'no available account'}"
@@ -2053,6 +2233,35 @@ class OpenCodeUltraAccountSwitcher:
             with contextlib.suppress(OSError):
                 os.close(fd)
             raise
+
+    def _run_on_credit_key(
+        self,
+        identifier: str,
+        opencode_bin: str,
+        opencode_args: list[str],
+        *,
+        fail_closed: bool,
+        quiet: bool,
+    ) -> None:
+        pool = self.credit_keys
+        try:
+            key_id = pool.resolve(identifier)
+            row = pool.key_status(key_id)
+            if row["disabled"]:
+                raise OpenCodeUltraError(f"credit key {key_id} is disabled")
+            if not row["usable"]:
+                if row["status"] == "ok":
+                    raise OpenCodeUltraError(
+                        f"credit key {key_id} has ${row['remainingUsd']:.2f} left under its ceiling"
+                    )
+                raise OpenCodeUltraError(f"credit key {key_id} is {row['status']}")
+        except ClaudeSwitchError as exc:
+            msg = f"ccswap opencode-ultra run: {exc}"
+            if fail_closed:
+                print(msg, file=sys.stderr)
+                sys.exit(3)
+            raise OpenCodeUltraError(msg) from None
+        sys.exit(pool.run(key_id, opencode_bin, opencode_args, quiet=quiet))
 
     # ------------------------------------------------------------------
     # Doctor audit
@@ -2169,6 +2378,59 @@ class OpenCodeUltraAccountSwitcher:
             not config_issues,
             "all Ultra opencode.json files are clean" if not config_issues else "; ".join(config_issues),
         )
+
+        # 3b. Gemini API credit keys: 0600 custody, clean isolated config, no key in JSON state.
+        credit_root = self.credit_keys.root
+        if credit_root.exists():
+            credit_issues: list[str] = []
+
+            def _credit_mode(path: Path, expected: int) -> None:
+                if not path.exists():
+                    return
+                if path.is_symlink():
+                    credit_issues.append(f"unexpected symlink: {path}")
+                    return
+                actual = stat.S_IMODE(path.stat().st_mode)
+                if actual != expected:
+                    credit_issues.append(f"{path} has mode {oct(actual)}, expected {oct(expected)}")
+
+            _credit_mode(credit_root, 0o700)
+            _credit_mode(self.credit_keys.keys_dir, 0o700)
+            key_values: list[str] = []
+            try:
+                reg = self.credit_keys.registry()
+                key_ids = self.credit_keys.ordered_ids(reg)
+            except ClaudeSwitchError as exc:
+                credit_issues.append(str(exc))
+                key_ids = []
+            for key_id in key_ids:
+                _credit_mode(self.credit_keys.key_path(key_id), 0o600)
+                _credit_mode(self.credit_keys.ledger_path(key_id), 0o600)
+                _credit_mode(self.credit_keys.state_path(key_id), 0o600)
+                try:
+                    key_values.append(self.credit_keys.key_value(key_id))
+                except ClaudeSwitchError as exc:
+                    credit_issues.append(str(exc))
+                cfg = self.credit_keys.xdg_dir(key_id) / "config" / "opencode" / "opencode.json"
+                if cfg.is_file() and not cfg.is_symlink():
+                    _credit_mode(cfg, 0o600)
+                    lowered = cfg.read_text(encoding="utf-8", errors="replace").lower()
+                    for forbidden in _FORBIDDEN_CONFIG_TOKENS:
+                        if forbidden in lowered:
+                            credit_issues.append(f"credit key {key_id} opencode.json contains forbidden {forbidden!r}")
+            for json_file in sorted(credit_root.glob("*.json")) + sorted(credit_root.glob("xdg/*/config/opencode/*.json")):
+                if json_file.is_symlink() or not json_file.is_file():
+                    continue
+                body = json_file.read_text(encoding="utf-8", errors="replace")
+                if any(v and v in body for v in key_values):
+                    credit_issues.append(f"{json_file} contains a raw key value")
+            _record(
+                "credit-key-custody",
+                not credit_issues,
+                f"{len(key_ids)} credit key(s): files 0600, configs clean, no raw key in JSON"
+                if not credit_issues
+                else "; ".join(credit_issues),
+            )
 
         # 4. T3 Code settings.json and wrapper scripts audit.
         settings_path = t3_settings_path or (Path.home() / ".t3" / "userdata" / "settings.json")
