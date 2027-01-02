@@ -25,7 +25,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from ccswap import keeper
 
@@ -60,7 +60,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 RESULT_PREFIX = "CCSWAP_FLEET_RESULT "
 _URL_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@]+)@")
@@ -72,7 +72,23 @@ _DISABLED_PUSH_RE = re.compile(r"^(?:disabled\b|no[_-]?push\b|none$)", re.IGNORE
 def redact_url(url):
     if not url:
         return ""
-    text = _URL_CREDS_RE.sub(r"\1[redacted]@", url.strip())
+    raw = url.strip()
+    if "://" in raw:
+        has_creds = bool(_URL_CREDS_RE.search(raw))
+        clean = _URL_CREDS_RE.sub(r"\1", raw)
+        try:
+            parts = urlsplit(clean)
+        except ValueError:
+            parts = None
+        if parts is not None and parts.scheme.lower() in ("http", "https"):
+            host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port = f":{parts.port}" if parts.port else ""
+            auth = "[redacted]@" if has_creds else ""
+            rebuilt = urlunsplit((parts.scheme, f"{auth}{host}{port}", parts.path, "", ""))
+            return _TOKEN_RE.sub("[redacted]", rebuilt)
+    text = _URL_CREDS_RE.sub(r"\1[redacted]@", raw)
     return _TOKEN_RE.sub("[redacted]", text)
 
 
@@ -347,11 +363,23 @@ def collect(days, code_roots):
                 except sqlite3.Error:
                     pass
 
+    add_proj_base = settings.get("addProjectBaseDirectory")
+    add_proj_base_str = str(Path(add_proj_base).expanduser()) if isinstance(add_proj_base, str) and add_proj_base.strip() else None
+
     unregistered = []
     seen_roots = set()
     seen_checkouts = set(registered_inodes)
+    scan_specs = []
+    if add_proj_base_str:
+        # T3 defaults to <addProjectBaseDirectory>/<host>/<owner>/<repo> (depth 3).
+        scan_specs.append((Path(add_proj_base_str), 3))
     for root_name in code_roots:
-        root_dir = home / root_name
+        p = Path(root_name).expanduser()
+        if not p.is_absolute():
+            p = home / root_name
+        scan_specs.append((p, 1))
+
+    for root_dir, max_depth in scan_specs:
         try:
             st = root_dir.stat()
         except OSError:
@@ -360,32 +388,38 @@ def collect(days, code_roots):
         if rkey in seen_roots:
             continue
         seen_roots.add(rkey)
-        try:
-            entries = sorted(root_dir.iterdir(), key=lambda p: p.name.lower())
-        except OSError:
-            continue
-        for entry in entries:
-            if entry.name.startswith(".") or not entry.is_dir():
-                continue
-            if os.path.normpath(str(entry)) in registered_paths:
+        stack = [(root_dir, 0)]
+        while stack:
+            cur_dir, depth = stack.pop()
+            if depth >= max_depth:
                 continue
             try:
-                est = entry.stat()
+                entries = sorted(cur_dir.iterdir(), key=lambda p: p.name.lower())
             except OSError:
                 continue
-            ckey = (est.st_dev, est.st_ino)
-            if ckey in seen_checkouts:
-                continue
-            if not (entry / ".git").exists():
-                continue
-            seen_checkouts.add(ckey)
-            git_info = inspect_git_dir(entry)
-            if git_info.get("canonicalRepo"):
-                unregistered.append({
-                    "path": str(entry),
-                    "name": entry.name,
-                    "git": git_info,
-                })
+            for entry in entries:
+                if entry.name.startswith(".") or entry.name == "node_modules" or not entry.is_dir():
+                    continue
+                if os.path.normpath(str(entry)) in registered_paths:
+                    continue
+                try:
+                    est = entry.stat()
+                except OSError:
+                    continue
+                ckey = (est.st_dev, est.st_ino)
+                if ckey in seen_checkouts:
+                    continue
+                if (entry / ".git").exists():
+                    seen_checkouts.add(ckey)
+                    git_info = inspect_git_dir(entry)
+                    if git_info.get("canonicalRepo"):
+                        unregistered.append({
+                            "path": str(entry),
+                            "name": entry.name,
+                            "git": git_info,
+                        })
+                elif depth + 1 < max_depth:
+                    stack.append((entry, depth + 1))
 
     lb = None
     if isinstance(client_settings, dict):
@@ -400,6 +434,7 @@ def collect(days, code_roots):
         "os": platform.system(),
         "arch": platform.machine(),
         "home": str(home),
+        "addProjectBaseDirectory": add_proj_base_str,
         "environmentId": env_id,
         "serverVersion": runtime.get("serverVersion"),
         "resources": resources,
@@ -428,8 +463,39 @@ if __name__ == "__main__":
 def redact_url(url: str) -> str:
     if not url:
         return ""
-    text = _URL_CREDS_RE.sub(r"\1[redacted]@", url.strip())
+    raw = url.strip()
+    if "://" in raw:
+        has_creds = bool(_URL_CREDS_RE.search(raw))
+        clean = _URL_CREDS_RE.sub(r"\1", raw)
+        try:
+            parts = urlsplit(clean)
+        except ValueError:
+            parts = None
+        if parts is not None and parts.scheme.lower() in ("http", "https"):
+            host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port = f":{parts.port}" if parts.port else ""
+            auth = "[redacted]@" if has_creds else ""
+            rebuilt = urlunsplit((parts.scheme, f"{auth}{host}{port}", parts.path, "", ""))
+            return _TOKEN_RE.sub("[redacted]", rebuilt)
+    text = _URL_CREDS_RE.sub(r"\1[redacted]@", raw)
     return _TOKEN_RE.sub("[redacted]", text)
+
+
+def strip_url_userinfo(url: str) -> str:
+    """Return an http(s) URL without userinfo, query string, or fragment."""
+    raw = _URL_CREDS_RE.sub(r"\1", url.strip())
+    if "://" not in raw:
+        return raw
+    parts = urlsplit(raw)
+    if parts.scheme.lower() not in ("http", "https"):
+        return raw
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{parts.port}" if parts.port else ""
+    return urlunsplit((parts.scheme, f"{host}{port}", parts.path, "", ""))
 
 
 def canonical_repo(url: str) -> str | None:
@@ -496,6 +562,18 @@ def parse_host_list(raw_hosts: list[str] | None) -> list[str]:
                 seen.add(validated)
                 result.append(validated)
     return result or ["local"]
+
+
+def parse_code_roots(raw_roots: list[str] | None) -> tuple[str, ...]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in list(DEFAULT_CODE_ROOTS) + list(raw_roots or []):
+        for part in item.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                out.append(cleaned)
+    return tuple(out)
 
 
 def parse_exclude_set(raw_excludes: list[str] | None) -> set[str]:
@@ -701,20 +779,30 @@ def _cell_for_host(repo: str, host: dict[str, Any]) -> dict[str, Any]:
 
 
 def _clone_url_for_repo(repo: str, observed_fetch: str | None) -> str:
-    if observed_fetch and "://" not in observed_fetch and "@" in observed_fetch:
-        return observed_fetch
+    if observed_fetch:
+        cleaned = observed_fetch.strip()
+        if "://" in cleaned:
+            return strip_url_userinfo(cleaned)
+        if "@" in cleaned:
+            return cleaned
     parts = repo.split("/", 1)
     if len(parts) == 2 and parts[0] == "github.com":
         return f"git@github.com:{parts[1]}.git"
-    return observed_fetch or f"https://{repo}.git"
+    return f"https://{repo}.git"
 
 
 def _suggest_destination(host: dict[str, Any], repo: str, existing_path: str | None) -> str:
-    home = host.get("home") or "~"
-    slug = repo.rsplit("/", 1)[-1]
-    base = f"{home}/code/{slug}"
-    if existing_path and os.path.normpath(existing_path) == os.path.normpath(base):
-        return f"{home}/code/{slug}-t3"
+    add_base = host.get("addProjectBaseDirectory")
+    if isinstance(add_base, str) and add_base.strip():
+        # Match T3's own default layout: <addProjectBaseDirectory>/<host>/<owner>/<repo>
+        base = os.path.normpath(os.path.join(add_base.strip(), *repo.split("/")))
+    else:
+        home = host.get("home") or "~"
+        parts = repo.split("/")
+        rel = os.path.join(*parts[1:]) if len(parts) >= 3 else parts[-1]
+        base = os.path.normpath(os.path.join(home, "code", rel))
+    if existing_path and os.path.normpath(existing_path) == base:
+        return f"{base}-t3"
     return base
 
 

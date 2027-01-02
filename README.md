@@ -110,6 +110,7 @@ Optional [five-hour window warming](docs/auto-switching.md#optional-five-hour-wi
 - [Dashboard and menu bar](https://github.com/errhythm/ccswap/blob/main/docs/dashboard.md)
 - [T3 Code hub](docs/hub.md): show ccswap quota in T3 Code as a CLIProxyAPI hub
 - [Keeper](docs/keeper.md): sign in once for all your machines, and share CLAUDE.md and AGENTS.md
+- [Fleet audit](docs/fleet.md): read-only cross-machine T3 Code repo coverage and load audit over SSH
 - [Extra-usage guard](docs/guard.md): a local proxy that stops Claude Code before it bills paid extra usage
 - [Statusline and mod](https://github.com/errhythm/ccswap/blob/main/docs/statusline-and-mod.md)
 - [Configuration, backup and sharing](https://github.com/errhythm/ccswap/blob/main/docs/configuration.md)

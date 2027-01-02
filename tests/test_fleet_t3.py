@@ -117,6 +117,12 @@ def test_redact_url_and_canonical_repo():
     assert fleet_t3.redact_url("https://alice:ghp_1234567890abcdef@github.com/Acme/Repo.git") == (
         "https://[redacted]@github.com/Acme/Repo.git"
     )
+    assert fleet_t3.redact_url("https://gitlab.example.com/a/b.git?access_token=secret123#frag") == (
+        "https://gitlab.example.com/a/b.git"
+    )
+    assert fleet_t3.strip_url_userinfo("https://[redacted]@gitlab.com/a/b.git?token=abc") == (
+        "https://gitlab.com/a/b.git"
+    )
     assert fleet_t3.canonical_repo("git@github.com:MvanHorn/LLMail.git") == "github.com/mvanhorn/llmail"
     assert fleet_t3.canonical_repo("https://user:secret@github.com/Esper-Labs/last30days-com.git") == (
         "github.com/esper-labs/last30days-com"
@@ -195,7 +201,7 @@ def test_audit_catches_missing_registrations_disabled_push_and_unreachable_host(
 
     llmail_fix = next(i for i in report["remediation"] if i["repo"] == "github.com/mvanhorn/llmail" and i["host"] == "t3-1")
     assert llmail_fix["action"] == "clone_and_register"
-    assert llmail_fix["destinationPath"] == "/home/u/code/llmail-t3"
+    assert llmail_fix["destinationPath"] == "/home/u/code/mvanhorn/llmail"
 
     # Keeper gap on t3-1 and unreachable t3-2 appear in findings.
     assert any("t3-1: ccswap keeper not connected" in f for f in report["findings"])
@@ -331,4 +337,91 @@ def test_parse_host_list_rejects_flag_injection():
     with pytest.raises(ValueError):
         fleet_t3.parse_host_list(["-oProxyCommand=evil"])
     assert fleet_t3.parse_host_list(["local,t3-1", "t3-1,office-mini"]) == ["local", "t3-1", "office-mini"]
+
+
+def test_non_clashing_destinations_and_clean_non_github_clone_url():
+    local = _make_host(
+        "local",
+        env_id="env-local",
+        projects=[
+            {
+                **_proj("p1", "AppOne", "/Users/u/code/one-app", "gitlab.com/one/app", total=5, top=2),
+                "git": {
+                    "exists": True,
+                    "isGit": True,
+                    "canonicalRepo": "gitlab.com/one/app",
+                    "fetchUrl": "https://[redacted]@gitlab.com/one/app.git",
+                    "pushUrl": "https://[redacted]@gitlab.com/one/app.git",
+                    "pushDisabled": False,
+                },
+            },
+            _proj("p2", "AppTwo", "/Users/u/code/two-app", "github.com/two/app", total=4, top=1),
+        ],
+    )
+    t3_1 = _make_host("t3-1", env_id="env-t3-1", projects=[])
+    t3_1["addProjectBaseDirectory"] = "/home/u/src"
+    report = fleet_t3.build_audit_report([local, t3_1], days=7)
+
+    fixes = {item["repo"]: item for item in report["remediation"] if item["host"] == "t3-1"}
+    assert fixes["gitlab.com/one/app"]["destinationPath"] == "/home/u/src/gitlab.com/one/app"
+    assert fixes["gitlab.com/one/app"]["cloneUrl"] == "https://gitlab.com/one/app.git"
+    assert fixes["github.com/two/app"]["destinationPath"] == "/home/u/src/github.com/two/app"
+    assert fixes["gitlab.com/one/app"]["destinationPath"] != fixes["github.com/two/app"]["destinationPath"]
+
+
+def test_probe_scans_add_project_base_directory_and_custom_code_root(tmp_path: Path):
+    home = tmp_path / "home"
+    t3_home = home / ".t3"
+    userdata = t3_home / "userdata"
+    userdata.mkdir(parents=True)
+    (userdata / "environment-id").write_text("env-test-2\n", encoding="utf-8")
+    (userdata / "settings.json").write_text(
+        json.dumps({"environmentName": "dev-box", "addProjectBaseDirectory": str(home / "t3-repos")}),
+        encoding="utf-8",
+    )
+
+    # Unregistered checkout in T3's 3-level layout under addProjectBaseDirectory
+    t3_repo = home / "t3-repos" / "github.com" / "acme" / "nested"
+    t3_repo.mkdir(parents=True)
+    subprocess.run(["git", "init", str(t3_repo)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(
+        ["git", "-C", str(t3_repo), "remote", "add", "origin", "https://gitlab.com/acme/nested.git?access_token=topsecret"],
+        check=True,
+    )
+
+    # Unregistered checkout under custom --code-root Developer
+    dev_repo = home / "Developer" / "sideproj"
+    dev_repo.mkdir(parents=True)
+    subprocess.run(["git", "init", str(dev_repo)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "-C", str(dev_repo), "remote", "add", "origin", "git@github.com:acme/sideproj.git"], check=True)
+
+    db_path = userdata / "statev2.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT, deleted_at TEXT)")
+    conn.execute(
+        "CREATE TABLE orchestration_v2_projection_threads "
+        "(thread_id TEXT, project_id TEXT, updated_at TEXT, deleted_at TEXT, payload_json TEXT)"
+    )
+    conn.commit()
+    conn.close()
+
+    env = dict(os.environ, HOME=str(home), T3CODE_HOME=str(t3_home))
+    proc = subprocess.run(
+        [sys.executable, "-", json.dumps({"days": 7, "codeRoots": list(fleet_t3.parse_code_roots(["Developer"]))})],
+        input=fleet_t3.PROBE_SCRIPT,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    line = next(row for row in proc.stdout.splitlines() if row.startswith(fleet_t3.RESULT_PREFIX))
+    data = json.loads(line[len(fleet_t3.RESULT_PREFIX):])
+
+    assert data["addProjectBaseDirectory"] == str(home / "t3-repos")
+    found = {c["git"]["canonicalRepo"]: c["git"]["fetchUrl"] for c in data["unregisteredCheckouts"]}
+    assert "gitlab.com/acme/nested" in found
+    assert "topsecret" not in found["gitlab.com/acme/nested"]
+    assert found["gitlab.com/acme/nested"] == "https://gitlab.com/acme/nested.git"
+    assert "github.com/acme/sideproj" in found
+
 

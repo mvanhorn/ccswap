@@ -1090,6 +1090,13 @@ def _fleet_command(argv: list[str]) -> None:
         help="exclude repos by canonical key, owner/repo, slug, or project title",
     )
     audit.add_argument(
+        "--code-root",
+        action="append",
+        default=None,
+        metavar="PATH[,PATH...]",
+        help="extra directory (relative to ~ or absolute) to scan for unregistered checkouts",
+    )
+    audit.add_argument(
         "--timeout",
         type=int,
         default=fleet_t3.DEFAULT_TIMEOUT_S,
@@ -1109,6 +1116,7 @@ def _fleet_command(argv: list[str]) -> None:
             days=args.days,
             min_threads=args.min_threads,
             excludes=args.exclude,
+            code_roots=fleet_t3.parse_code_roots(args.code_root),
             timeout=args.timeout,
         )
         if args.json:
