@@ -18,7 +18,8 @@ stdlib-only Python 3.9+ probe sent over ``ssh -T -o BatchMode=yes``, then:
 from __future__ import annotations
 
 import json
-import os
+import ntpath
+import posixpath
 import re
 import subprocess
 import sys
@@ -793,15 +794,17 @@ def _clone_url_for_repo(repo: str, observed_fetch: str | None) -> str:
 
 def _suggest_destination(host: dict[str, Any], repo: str, existing_path: str | None) -> str:
     add_base = host.get("addProjectBaseDirectory")
+    home = host.get("home") or "~"
+    use_win = host.get("os") == "Windows" or "\\" in (add_base or "") or "\\" in home
+    pathmod = ntpath if use_win else posixpath
     if isinstance(add_base, str) and add_base.strip():
         # Match T3's own default layout: <addProjectBaseDirectory>/<host>/<owner>/<repo>
-        base = os.path.normpath(os.path.join(add_base.strip(), *repo.split("/")))
+        base = pathmod.normpath(pathmod.join(add_base.strip(), *repo.split("/")))
     else:
-        home = host.get("home") or "~"
         parts = repo.split("/")
-        rel = os.path.join(*parts[1:]) if len(parts) >= 3 else parts[-1]
-        base = os.path.normpath(os.path.join(home, "code", rel))
-    if existing_path and os.path.normpath(existing_path) == base:
+        rel = pathmod.join(*parts[1:]) if len(parts) >= 3 else parts[-1]
+        base = pathmod.normpath(pathmod.join(home, "code", rel))
+    if existing_path and pathmod.normpath(existing_path) == base:
         return f"{base}-t3"
     return base
 

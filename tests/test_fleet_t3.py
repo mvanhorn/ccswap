@@ -286,7 +286,7 @@ def test_probe_script_reads_live_sqlite_ro_without_immutable(tmp_path: Path):
     conn.commit()
     conn.close()
 
-    env = dict(os.environ, HOME=str(home), T3CODE_HOME=str(t3_home))
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), T3CODE_HOME=str(t3_home))
     proc = subprocess.run(
         [sys.executable, "-", json.dumps({"days": 7, "codeRoots": ["code"]})],
         input=fleet_t3.PROBE_SCRIPT,
@@ -405,7 +405,7 @@ def test_probe_scans_add_project_base_directory_and_custom_code_root(tmp_path: P
     conn.commit()
     conn.close()
 
-    env = dict(os.environ, HOME=str(home), T3CODE_HOME=str(t3_home))
+    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), T3CODE_HOME=str(t3_home))
     proc = subprocess.run(
         [sys.executable, "-", json.dumps({"days": 7, "codeRoots": list(fleet_t3.parse_code_roots(["Developer"]))})],
         input=fleet_t3.PROBE_SCRIPT,
