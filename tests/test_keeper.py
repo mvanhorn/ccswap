@@ -827,3 +827,86 @@ def test_t3_favorites_preserves_symlink_and_mode(ssh):
     assert stat.S_IMODE(real.stat().st_mode) == 0o600
     assert json.loads(real.read_text())["favorites"] == [_fav("codex", "gpt-6.3-astra")]
 
+
+def test_t3_favorites_missing_or_null_key_takes_keeper_instead_of_unstarring(ssh):
+    mac = ssh("mac")
+    mac_settings = _t3_settings(mac, [_fav("codex", "gpt-6.3-astra"), _fav("claudeAgent", "claude-opus-5-6")])
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    assert keeper_t3.sync_t3_favorites()[1] == []
+
+    laptop = ssh("laptop")
+    laptop_settings = _t3_settings(laptop, None)
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    assert keeper_t3.sync_t3_favorites()[1] == []
+    assert json.loads(laptop_settings.read_text())["favorites"] == [
+        _fav("codex", "gpt-6.3-astra"),
+        _fav("claudeAgent", "claude-opus-5-6"),
+    ]
+
+    # Resetting settings.json (removing the `favorites` key) must restore from
+    # the keeper, not wipe favorites everywhere.
+    _t3_settings(laptop, None)
+    assert keeper_t3.sync_t3_favorites()[1] == []
+    expected = [_fav("codex", "gpt-6.3-astra"), _fav("claudeAgent", "claude-opus-5-6")]
+    assert json.loads(laptop_settings.read_text())["favorites"] == expected
+
+    ssh("mac")
+    assert keeper_t3.sync_t3_favorites()[1] == []
+    assert json.loads(mac_settings.read_text())["favorites"] == expected
+
+    # An explicit empty list `[]` IS authoritative and propagates unstarring.
+    _t3_settings(mac, [])
+    assert keeper_t3.sync_t3_favorites()[1] == []
+    ssh("laptop")
+    assert keeper_t3.sync_t3_favorites()[1] == []
+    assert json.loads(laptop_settings.read_text())["favorites"] == []
+
+
+def test_t3_favorites_first_sync_preserves_legacy_client_settings_favorites(ssh):
+    mac = ssh("mac")
+    _t3_settings(mac, [_fav("codex", "gpt-6.3-astra")])
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    assert keeper_t3.sync_t3_favorites()[1] == []
+
+    laptop = ssh("laptop")
+    laptop_settings = _t3_settings(laptop, None)
+    (laptop_settings.with_name("client-settings.json")).write_text(
+        json.dumps({"favorites": [_fav("cursor", "grok-5-beta")]}),
+        encoding="utf-8",
+    )
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    assert keeper_t3.sync_t3_favorites()[1] == []
+    assert json.loads(laptop_settings.read_text())["favorites"] == [
+        _fav("codex", "gpt-6.3-astra"),
+        _fav("cursor", "grok-5-beta"),
+    ]
+
+
+def test_t3_favorites_use_mine_does_not_overwrite_newer_keeper_stars_when_unchanged(ssh):
+    mac = ssh("mac")
+    mac_settings = _t3_settings(mac, [_fav("codex", "gpt-6.3-astra")])
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    assert keeper_t3.sync_t3_favorites()[1] == []
+
+    laptop = ssh("laptop")
+    laptop_settings = _t3_settings(laptop, [_fav("codex", "gpt-6.3-astra")])
+    keeper.connect("mini", [], {}, [], t3_favorites=True)
+    assert keeper_t3.sync_t3_favorites()[1] == []
+
+    # Mac stars a new model and syncs to the keeper.
+    ssh("mac")
+    _t3_settings(mac, [_fav("codex", "gpt-6.3-astra"), _fav("antigravity", "gemini-4-neon")])
+    assert keeper_t3.sync_t3_favorites()[1] == []
+
+    # Laptop has not changed its favorites, but runs `--use mine` (e.g. for CLAUDE.md).
+    ssh("laptop")
+    assert keeper_t3.sync_t3_favorites("mine")[1] == []
+    expected = [_fav("codex", "gpt-6.3-astra"), _fav("antigravity", "gemini-4-neon")]
+    assert json.loads(laptop_settings.read_text())["favorites"] == expected
+
+    # Mac's new star is still intact on its next sync.
+    ssh("mac")
+    assert keeper_t3.sync_t3_favorites()[1] == []
+    assert json.loads(mac_settings.read_text())["favorites"] == expected
+
+

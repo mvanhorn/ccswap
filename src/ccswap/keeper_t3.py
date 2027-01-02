@@ -171,6 +171,24 @@ def _count_label(count: int) -> str:
     return "1 model" if count == 1 else f"{count} models"
 
 
+def _read_legacy_client_favorites(settings_path: Path) -> list[dict[str, str]]:
+    """Read legacy desktop favorites from sibling client-settings.json when present."""
+    client_path = settings_path.with_name("client-settings.json")
+    try:
+        raw = json.loads(client_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    raw_favs = raw.get("favorites")
+    if not isinstance(raw_favs, list) or not raw_favs:
+        return []
+    try:
+        return _normalize(raw_favs)
+    except KeeperError:
+        return []
+
+
 def sync_t3_favorites(
     use: str | None = None,
     *,
@@ -187,16 +205,28 @@ def sync_t3_favorites(
         try:
             resolved, before_text, data, mode = _read_t3_settings(path)
             raw_local = data.get("favorites")
-            local_favs = _normalize(raw_local) if raw_local is not None else []
+            local_favs = _normalize(raw_local) if raw_local is not None else None
         except ClaudeSwitchError as exc:
             problems.append(f"t3 favorites: {exc}")
             return done, problems
 
         base = config.get("t3_favorites")
+        # T3 treats missing/null favorites as unmigrated, not "all unstarred".
+        # On a first sync with an unmigrated server file, include legacy desktop
+        # favorites from client-settings.json so writing settings.json does not
+        # bypass T3's one-time migration and drop them.
+        send_favs = local_favs
+        if send_favs is None and base is None:
+            legacy = _read_legacy_client_favorites(path)
+            if legacy:
+                send_favs = legacy
+
         request = {
-            "favorites": local_favs,
+            "favorites": send_favs,
             "base": base,
-            "force": use == "mine",
+            # Match keeper_files: `--use mine` only overrides when this machine
+            # actually changed its favorites since the last agreed base.
+            "force": use == "mine" and send_favs is not None and send_favs != base,
             "take_keeper": use in ("theirs", "keeper"),
         }
         try:
